@@ -1,0 +1,160 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function isAdmin() {
+      return signedIn() &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
+    }
+
+    // Checks an order with the price list, so nobody can send a wrong total.
+    // Firebase has a limit for long rules, so an order has at most 10 items.
+    // The numbers are the same as in lib/models/order_totals.dart
+    // Gives the cost of one item. The text 'wrong' stops the whole order,
+    // because text cannot be added to a number.
+    function itemCost(item, prices, extras) {
+      return item.quantity is int && item.quantity > 0
+        && item.extras is string && item.image is string
+        && item.price == prices[item.name] + (item.extras == '' ? 0 : extras)
+        ? item.price * item.quantity : 'wrong';
+    }
+    function cost(items, i, shop) {
+      return i < items.size() ? itemCost(items[i], shop.items, shop.extras) : 0;
+    }
+    // The coupon must exist, and the same order must mark it as used.
+    // A used coupon can never be marked again, so it works only once.
+    // A coupon that was deleted and added again has a new id, so it works again.
+    function couponIsRight(order, orderId, sum, full) {
+      let coupon = get(/databases/$(database)/documents/coupons/$(order.coupon)).data;
+      return sum >= coupon.minimum
+        && math.abs(order.discount - full * coupon.percent * 0.01) < 1
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)/usedCoupons/$(coupon.id)).data.order == orderId;
+    }
+    function orderIsRight(order, orderId) {
+      let shop = get(/databases/$(database)/documents/settings/prices).data;
+      let items = order.items;
+      let sum = cost(items, 0, shop) + cost(items, 1, shop)
+        + cost(items, 2, shop) + cost(items, 3, shop) + cost(items, 4, shop)
+        + cost(items, 5, shop) + cost(items, 6, shop) + cost(items, 7, shop)
+        + cost(items, 8, shop) + cost(items, 9, shop);
+      let full = sum + order.tax;
+      return items is list && items.size() > 0 && items.size() <= 10
+        && order.currency == 'PKR'
+        && order.subtotal == sum
+        && math.abs(order.tax - sum * 0.05) < 1
+        && (order.coupon == '' ? order.discount == 0
+            : couponIsRight(order, orderId, sum, full))
+        && order.delivery == 150
+        && order.total == full - order.discount + order.delivery;
+    }
+    // Wrong kinds of data would stop the screens of the admin
+    function orderTextIsRight(order) {
+      return order.customerName is string && order.phone is string
+        && order.email is string && order.address is string
+        && order.paymentMethod is string && order.paymentReference is string
+        && order.paymentScreenshot is string;
+    }
+
+    // Nobody can make themselves an admin
+    match /users/{userId} {
+      allow read: if signedIn() && (request.auth.uid == userId || isAdmin());
+      allow create: if signedIn() && request.auth.uid == userId
+        && request.resource.data.role == 'customer'
+        && request.resource.data.name is string
+        && request.resource.data.email == request.auth.token.email;
+      allow update: if (signedIn() && request.auth.uid == userId
+          && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['name', 'phone', 'address'])
+          && request.resource.data.name is string
+          && request.resource.data.phone is string
+          && request.resource.data.address is string)
+        || (isAdmin() && request.resource.data.diff(resource.data)
+             .affectedKeys().hasOnly(['role']));
+
+      match /cart/{itemId} {
+        allow read, write: if signedIn() && request.auth.uid == userId;
+      }
+
+      // Saved together with the order. Nobody can change or delete it.
+      match /usedCoupons/{couponId} {
+        allow read: if signedIn() && request.auth.uid == userId;
+        allow create: if signedIn() && request.auth.uid == userId
+          && request.resource.data.keys().hasOnly(['order']);
+      }
+    }
+
+    // Admins add and delete coupons
+    match /coupons/{code} {
+      allow read: if signedIn();
+      allow create: if isAdmin() && code.matches('^[A-Z0-9]{3,20}$')
+        && request.resource.data.id.matches('^[A-Z0-9]+-[0-9]+$')
+        && request.resource.data.percent is int
+        && request.resource.data.percent >= 1
+        && request.resource.data.percent <= 90
+        && request.resource.data.minimum is number
+        && request.resource.data.minimum >= 0;
+      allow delete: if isAdmin();
+    }
+
+    // Everyone who is logged in sees the menu, only admins change it
+    match /menu/{itemId} {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+
+    match /orders/{orderId} {
+      allow read: if signedIn()
+        && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if signedIn()
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.status == 'Pending'
+        && request.resource.data.paymentStatus in
+           ['Pay on delivery', 'Waiting for check', 'Not charged']
+        && orderTextIsRight(request.resource.data)
+        && orderIsRight(request.resource.data, orderId)
+        && request.resource.data.createdAt == request.time;
+      // Admin: status and payment. Customer: cancel in the first 5 minutes.
+      allow update: if (isAdmin() && request.resource.data.diff(resource.data)
+            .affectedKeys().hasOnly(['status', 'paymentStatus']))
+        || (signedIn() && resource.data.userId == request.auth.uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+            && resource.data.status == 'Pending'
+            && request.resource.data.status == 'Cancelled'
+            && request.time < resource.data.createdAt + duration.value(5, 'm'));
+    }
+
+    // Details of the shop (settings/shop) and the prices (settings/prices)
+    match /settings/{document} {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+
+    // Everyone sees the stars, and customers change only their own
+    match /ratings/{userId} {
+      allow read: if signedIn();
+      allow create, update: if signedIn() && request.auth.uid == userId
+        && request.resource.data.values().hasOnly([1, 2, 3, 4, 5]);
+    }
+
+    match /reviews/{reviewId} {
+      allow read: if isAdmin();
+      // A customer reads only their own. It is null before it is sent.
+      allow get: if signedIn()
+        && (resource == null || resource.data.userId == request.auth.uid);
+      // Feedback for an order has the ID of the order, so it is sent only once
+      allow create: if signedIn()
+        && request.resource.data.userId == request.auth.uid
+        && ((!('order' in request.resource.data) && !reviewId.matches('^ORD.*'))
+          || (request.resource.data.order == reviewId
+            && get(/databases/$(database)/documents/orders/$(reviewId)).data.userId == request.auth.uid))
+        && request.resource.data.customerName is string
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.rating is int
+        && request.resource.data.rating >= 1
+        && request.resource.data.rating <= 5
+        && request.resource.data.comment is string
+        && request.resource.data.comment.size() <= 300;
+    }
+  }
+}
